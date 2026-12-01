@@ -1,12 +1,12 @@
 name: Deploy
 
-# On every push to main:
+# On every push to dev (the main branch):
 #   changes -> CI -> terraform apply (if infrastructure/ changed)
 #                 -> build & push images to GHCR (if app code changed)
 #                 -> deploy to the Hetzner server over SSH -> smoke test
 on:
   push:
-    branches: [main]
+    branches: [dev]
   workflow_dispatch:
     inputs:
       infrastructure:
@@ -183,6 +183,7 @@ jobs:
       - name: Choose image tag
         id: tag
         run: |
+          # shellcheck disable=SC2029 # REMOTE_DIR is meant to expand locally
           if [ "${{ needs.images.result }}" = "success" ]; then
             tag="${{ github.sha }}"
           else
@@ -232,10 +233,12 @@ jobs:
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # shellcheck disable=SC2029 # the actor and REMOTE_DIR are meant to expand locally
           echo "$GHCR_TOKEN" | ssh server "docker login ghcr.io -u '${{ github.actor }}' --password-stdin"
+          # shellcheck disable=SC2029
           ssh server "$REMOTE_DIR/scripts/server-deploy.sh" && status=0 || status=$?
           ssh server "docker logout ghcr.io" || true
-          exit $status
+          exit "$status"
 
       - name: Smoke test
         env:

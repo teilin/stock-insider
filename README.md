@@ -224,9 +224,9 @@ Only open-market purchases (code `P`) count. US Form 4/A amendments are excluded
 |---|---|---|
 | `ci.yml` | pull requests, pushes to other branches | Zig tests and release builds (all 4 projects), frontend lint and build, `terraform fmt`/`validate`, compose validation, ShellCheck |
 | `terraform-plan.yml` | pull requests touching `infrastructure/` | `terraform plan` against the real state, posted as a PR comment |
-| `deploy.yml` | push to `main`, or run manually | the pipeline below |
+| `deploy.yml` | push to `dev` (the main branch), or run manually | the pipeline below |
 
-The deploy pipeline on `main`:
+The deploy pipeline on `dev`:
 
 ```
 changes ─► CI ─┬─► terraform apply           (only if infrastructure/ changed)

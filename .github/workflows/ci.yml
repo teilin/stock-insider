@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches-ignore: [main] # main runs CI as part of deploy.yml
+    branches-ignore: [dev] # dev runs CI as part of deploy.yml
   workflow_call:
 
 permissions:
