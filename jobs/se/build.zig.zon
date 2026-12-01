@@ -1,0 +1,10 @@
+.{
+    .name = .insider_job_se,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .shared = .{ .path = "../../shared" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+    .fingerprint = 0xf7706eec76a93ad6,
+}

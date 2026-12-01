@@ -1,0 +1,97 @@
+# Local development stack.
+#
+#   docker compose -f docker-compose.dev.yml up --build        # db, migrations, api, web
+#   docker compose -f docker-compose.dev.yml run --rm job-se --days 30
+#   SEC_USER_AGENT="Your Name you@example.com" \
+#     docker compose -f docker-compose.dev.yml run --rm job-us --days 3
+#
+# Web (hot reload): http://localhost:3000   API: http://localhost:8080
+# Postgres:         postgresql://insider:insider@localhost:5432/insider
+#
+# After changing Zig code:  docker compose -f docker-compose.dev.yml up -d --build api
+name: stock-insider-dev
+
+x-db-url: &db-url postgresql://insider:insider@db:5432/insider
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: insider
+      POSTGRES_PASSWORD: insider
+      POSTGRES_DB: insider
+    ports: ["${DB_PORT:-5432}:5432"]
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U insider -d insider"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Applies every migration on each `up` (they are idempotent), so schema
+  # changes reach an existing dev database without a reset.
+  migrate:
+    image: postgres:17-alpine
+    environment:
+      PGPASSWORD: insider
+    volumes:
+      - ./db/migrations:/migrations:ro
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        for f in /migrations/*.sql; do
+          echo "applying $$f"
+          psql -v ON_ERROR_STOP=1 -q -h db -U insider -d insider -f "$$f"
+        done
+    depends_on:
+      db: { condition: service_healthy }
+    restart: "no"
+
+  api:
+    build: { context: ., dockerfile: backend/Dockerfile }
+    environment:
+      DATABASE_URL: *db-url
+      PORT: "8080"
+      DB_POOL_SIZE: "4"
+      CORS_ORIGIN: http://localhost:3000
+    ports: ["${API_PORT:-8080}:8080"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  web:
+    build: { context: ./frontend, dockerfile: Dockerfile.dev }
+    environment:
+      API_URL: http://api:8080
+      WATCHPACK_POLLING: "${WATCHPACK_POLLING:-false}" # set true on macOS/Windows if reload misses changes
+    ports: ["${WEB_PORT:-3000}:3000"]
+    volumes:
+      - ./frontend:/app
+      - web-node-modules:/app/node_modules
+      - web-next:/app/.next
+    depends_on: [api]
+
+  # ---- market jobs: run on demand ------------------------------------------
+  job-us:
+    build: { context: ., dockerfile: jobs/us/Dockerfile }
+    profiles: [jobs]
+    environment:
+      DATABASE_URL: *db-url
+      SEC_USER_AGENT: ${SEC_USER_AGENT:-}
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  job-se:
+    build: { context: ., dockerfile: jobs/se/Dockerfile }
+    profiles: [jobs]
+    environment:
+      DATABASE_URL: *db-url
+      FI_USER_AGENT: ${FI_USER_AGENT:-stock-insider-dev/0.1}
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+volumes:
+  db-data:
+  web-node-modules:
+  web-next:

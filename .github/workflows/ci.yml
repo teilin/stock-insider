@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches-ignore: [main] # main runs CI as part of deploy.yml
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  zig:
+    name: Zig (${{ matrix.project }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [shared, jobs/us, jobs/se, backend]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Install libpq
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libpq-dev
+      - name: Test
+        working-directory: ${{ matrix.project }}
+        run: zig build test --summary all
+      - name: Build (ReleaseSafe)
+        working-directory: ${{ matrix.project }}
+        run: zig build -Doptimize=ReleaseSafe
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npx eslint
+      - run: npx next build
+        env:
+          NEXT_TELEMETRY_DISABLED: 1
+
+  terraform:
+    name: Terraform
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infrastructure
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.2
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate
+
+  config:
+    name: Compose & scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Validate compose files
+        env:
+          POSTGRES_PASSWORD: ci
+          SEC_USER_AGENT: ci
+        run: |
+          docker compose -f docker-compose.yml --profile jobs config -q
+          docker compose -f docker-compose.dev.yml --profile jobs config -q
+      - name: ShellCheck
+        run: shellcheck --severity=warning scripts/*.sh

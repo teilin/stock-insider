@@ -1,0 +1,9 @@
+# cp terraform.tfvars.example terraform.tfvars   (terraform.tfvars is git-ignored)
+# Token: export TF_VAR_hcloud_token=... instead of writing it here.
+# In GitHub Actions these come from the SSH_PUBLIC_KEYS variable and HCLOUD_TOKEN secret.
+ssh_public_keys = [
+  "ssh-ed25519 AAAA... you@laptop",
+  "ssh-ed25519 AAAA... github-actions-deploy",
+]
+location    = "nbg1"
+server_type = "cx23"

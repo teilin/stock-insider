@@ -1,0 +1,246 @@
+name: Deploy
+
+# On every push to main:
+#   changes -> CI -> terraform apply (if infrastructure/ changed)
+#                 -> build & push images to GHCR (if app code changed)
+#                 -> deploy to the Hetzner server over SSH -> smoke test
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      infrastructure:
+        description: Run terraform apply
+        type: boolean
+        default: false
+      rebuild:
+        description: Rebuild all images and deploy
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+# Never run two deploys (or two terraform applies) at the same time.
+concurrency:
+  group: production
+  cancel-in-progress: false
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      infra: ${{ github.event_name == 'workflow_dispatch' && inputs.infrastructure || steps.filter.outputs.infra }}
+      app: ${{ github.event_name == 'workflow_dispatch' && inputs.rebuild || steps.filter.outputs.app }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@v4
+        id: filter
+        if: github.event_name == 'push'
+        with:
+          filters: |
+            infra:
+              - 'infrastructure/**'
+            app:
+              - 'backend/**'
+              - 'shared/**'
+              - 'jobs/**'
+              - 'frontend/**'
+              - 'db/**'
+              - 'deploy/**'
+              - 'scripts/**'
+              - 'docker-compose.yml'
+              - 'Caddyfile'
+
+  ci:
+    needs: changes
+    if: needs.changes.outputs.infra == 'true' || needs.changes.outputs.app == 'true'
+    uses: ./.github/workflows/ci.yml
+
+  infrastructure:
+    name: Terraform apply
+    needs: [changes, ci]
+    if: needs.changes.outputs.infra == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      TF_VAR_hcloud_token: ${{ secrets.HCLOUD_TOKEN }}
+      TF_VAR_ssh_public_keys: ${{ vars.SSH_PUBLIC_KEYS }}
+      TF_VAR_location: ${{ vars.HCLOUD_LOCATION || 'nbg1' }}
+      TF_VAR_server_type: ${{ vars.HCLOUD_SERVER_TYPE || 'cx23' }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.TF_STATE_ACCESS_KEY }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_SECRET_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/terraform-init
+        with:
+          bucket: ${{ vars.TF_STATE_BUCKET }}
+          endpoint: ${{ vars.TF_STATE_ENDPOINT }}
+          access-key: ${{ secrets.TF_STATE_ACCESS_KEY }}
+          secret-key: ${{ secrets.TF_STATE_SECRET_KEY }}
+      - name: terraform apply
+        working-directory: infrastructure
+        run: terraform apply -input=false -auto-approve
+
+  images:
+    name: Image (${{ matrix.name }})
+    needs: [changes, ci]
+    if: needs.changes.outputs.app == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { name: api, context: ., file: backend/Dockerfile }
+          - { name: web, context: frontend, file: frontend/Dockerfile }
+          - { name: job-us, context: ., file: jobs/us/Dockerfile }
+          - { name: job-se, context: ., file: jobs/se/Dockerfile }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Registry name
+        run: echo "IMAGE_REGISTRY=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          push: true
+          tags: |
+            ${{ env.IMAGE_REGISTRY }}/${{ matrix.name }}:${{ github.sha }}
+            ${{ env.IMAGE_REGISTRY }}/${{ matrix.name }}:latest
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+  deploy:
+    name: Deploy to Hetzner
+    needs: [changes, infrastructure, images]
+    # Run when anything changed, as long as nothing upstream failed
+    # (skipped infrastructure/images jobs are fine).
+    if: >-
+      !cancelled() && !contains(needs.*.result, 'failure') &&
+      (needs.changes.outputs.infra == 'true' || needs.changes.outputs.app == 'true')
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ steps.target.outputs.url }}
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.TF_STATE_ACCESS_KEY }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.TF_STATE_SECRET_KEY }}
+      REMOTE_DIR: /opt/stock-insider
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/terraform-init
+        with:
+          bucket: ${{ vars.TF_STATE_BUCKET }}
+          endpoint: ${{ vars.TF_STATE_ENDPOINT }}
+          access-key: ${{ secrets.TF_STATE_ACCESS_KEY }}
+          secret-key: ${{ secrets.TF_STATE_SECRET_KEY }}
+
+      - name: Resolve server
+        id: target
+        env:
+          SITE_ADDRESS: ${{ vars.SITE_ADDRESS }}
+        run: |
+          host=$(terraform -chdir=infrastructure output -raw ipv4)
+          echo "host=$host" >> "$GITHUB_OUTPUT"
+          if [ -z "$SITE_ADDRESS" ] || [[ "$SITE_ADDRESS" == :* ]]; then
+            echo "url=http://$host" >> "$GITHUB_OUTPUT"
+          else
+            echo "url=https://$SITE_ADDRESS" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up SSH
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}
+          HOST: ${{ steps.target.outputs.host }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          # A just-created server needs a minute before sshd answers.
+          for i in $(seq 1 30); do
+            if ssh-keyscan -T 5 -t ed25519 "$HOST" > ~/.ssh/known_hosts 2>/dev/null && [ -s ~/.ssh/known_hosts ]; then break; fi
+            echo "waiting for ssh on $HOST ($i)"; sleep 10
+          done
+          [ -s ~/.ssh/known_hosts ] || { echo "ssh not reachable on $HOST"; exit 1; }
+          cat >> ~/.ssh/config <<EOF
+          Host server
+            HostName $HOST
+            User root
+            IdentityFile ~/.ssh/id_deploy
+            StrictHostKeyChecking yes
+            ServerAliveInterval 30
+          EOF
+          ssh server 'cloud-init status --wait >/dev/null 2>&1 || true; mkdir -p '"$REMOTE_DIR"
+
+      - name: Choose image tag
+        id: tag
+        run: |
+          if [ "${{ needs.images.result }}" = "success" ]; then
+            tag="${{ github.sha }}"
+          else
+            # No new images in this run: keep what the server runs (or latest on a new server).
+            tag=$(ssh server "grep -s '^IMAGE_TAG=' $REMOTE_DIR/.env | cut -d= -f2- | tr -d \"'\"" || true)
+            tag=${tag:-latest}
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Deploying image tag: $tag"
+
+      - name: Write .env
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          FI_USER_AGENT: ${{ vars.FI_USER_AGENT }}
+          SITE_ADDRESS: ${{ vars.SITE_ADDRESS }}
+          IMAGE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          for v in POSTGRES_PASSWORD SEC_USER_AGENT; do
+            [ -n "${!v}" ] || { echo "secret $v is not set"; exit 1; }
+          done
+          for v in POSTGRES_PASSWORD SEC_USER_AGENT FI_USER_AGENT SITE_ADDRESS; do
+            [[ "${!v}" != *"'"* ]] || { echo "$v must not contain single quotes"; exit 1; }
+          done
+          umask 077
+          {
+            echo "POSTGRES_USER='insider'"
+            echo "POSTGRES_DB='insider'"
+            echo "POSTGRES_PASSWORD='$POSTGRES_PASSWORD'"
+            echo "SEC_USER_AGENT='$SEC_USER_AGENT'"
+            echo "FI_USER_AGENT='${FI_USER_AGENT:-stock-insider/0.1}'"
+            echo "SITE_ADDRESS='${SITE_ADDRESS:-:80}'"
+            echo "DATA_DIR='/mnt/data'"
+            echo "IMAGE_REGISTRY='ghcr.io/${GITHUB_REPOSITORY,,}'"
+            echo "IMAGE_TAG='$IMAGE_TAG'"
+          } > .env.production
+
+      - name: Upload deployment files
+        run: |
+          rsync -az --chmod=F600 .env.production server:"$REMOTE_DIR/.env"
+          rsync -az --relative \
+            docker-compose.yml Caddyfile db/migrations scripts deploy \
+            server:"$REMOTE_DIR/"
+          rm -f .env.production
+
+      - name: Pull and restart
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GHCR_TOKEN" | ssh server "docker login ghcr.io -u '${{ github.actor }}' --password-stdin"
+          ssh server "$REMOTE_DIR/scripts/server-deploy.sh" && status=0 || status=$?
+          ssh server "docker logout ghcr.io" || true
+          exit $status
+
+      - name: Smoke test
+        env:
+          URL: ${{ steps.target.outputs.url }}
+        run: |
+          curl -fsS --retry 20 --retry-delay 6 --retry-all-errors --max-time 10 "$URL/api/health"
+          echo
+          curl -fsS --retry 10 --retry-delay 6 --retry-all-errors --max-time 20 -o /dev/null -w "web: HTTP %{http_code}\n" "$URL/"

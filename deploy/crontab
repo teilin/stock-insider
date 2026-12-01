@@ -1,0 +1,10 @@
+# Installed to /etc/cron.d/stock-insider on every deploy. Times are UTC.
+# One line per market job. Images are pulled at deploy time, so jobs run offline from GHCR.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# US: SEC daily indexes are published around 03:00 UTC.
+15 4,12 * * * root cd /opt/stock-insider && docker compose run --rm job-us >> /var/log/stock-insider-job-us.log 2>&1
+
+# Sweden: FI publishes around the clock; re-sync the last 7 days every 3 hours.
+30 */3 * * * root cd /opt/stock-insider && docker compose run --rm job-se >> /var/log/stock-insider-job-se.log 2>&1

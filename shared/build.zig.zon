@@ -1,0 +1,7 @@
+.{
+    .name = .stock_insider_shared,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+    .fingerprint = 0x8fd5a7f8f00a409c,
+}

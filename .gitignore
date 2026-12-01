@@ -1,0 +1,7 @@
+.env
+.env.production
+data/
+zig-out/
+.zig-cache/
+deploy_key
+deploy_key.pub

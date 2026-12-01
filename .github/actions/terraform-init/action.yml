@@ -1,0 +1,47 @@
+name: Terraform init
+description: Install Terraform and initialise infrastructure/ with the Hetzner Object Storage backend.
+inputs:
+  bucket:
+    description: State bucket name
+    required: true
+  endpoint:
+    description: Object Storage endpoint, e.g. https://fsn1.your-objectstorage.com
+    required: true
+  access-key:
+    description: Object Storage access key
+    required: true
+  secret-key:
+    description: Object Storage secret key
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: hashicorp/setup-terraform@v4
+      with:
+        terraform_version: 1.17.2
+        terraform_wrapper: false
+
+    - name: terraform init
+      shell: bash
+      working-directory: infrastructure
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.access-key }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.secret-key }}
+        STATE_BUCKET: ${{ inputs.bucket }}
+        STATE_ENDPOINT: ${{ inputs.endpoint }}
+      run: |
+        cat > backend.hcl <<HCL
+        bucket = "${STATE_BUCKET}"
+        key    = "infrastructure/terraform.tfstate"
+        region = "eu-central"
+        endpoints = {
+          s3 = "${STATE_ENDPOINT}"
+        }
+        use_path_style              = true
+        skip_credentials_validation = true
+        skip_region_validation      = true
+        skip_requesting_account_id  = true
+        skip_metadata_api_check     = true
+        skip_s3_checksum            = true
+        HCL
+        terraform init -input=false -backend-config=backend.hcl

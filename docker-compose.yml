@@ -1,0 +1,78 @@
+# Production stack: Postgres + API + web + Caddy (TLS), plus the market jobs
+# which run from cron (deploy/crontab):  docker compose run --rm job-us
+#
+# Images are built and pushed by GitHub Actions (IMAGE_REGISTRY/IMAGE_TAG are
+# written to .env on deploy). `build:` is kept for building locally or on the
+# server with scripts/deploy.sh.
+name: stock-insider
+
+x-db-url: &db-url postgresql://${POSTGRES_USER:-insider}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-insider}
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-insider}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-insider}
+    volumes:
+      - ${DATA_DIR:-./data}/postgres:/var/lib/postgresql/data
+      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    shm_size: 256mb
+
+  api:
+    image: ${IMAGE_REGISTRY:-stock-insider}/api:${IMAGE_TAG:-latest}
+    build: { context: ., dockerfile: backend/Dockerfile }
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: *db-url
+      PORT: "8080"
+      DB_POOL_SIZE: "8"
+    depends_on:
+      db: { condition: service_healthy }
+
+  web:
+    image: ${IMAGE_REGISTRY:-stock-insider}/web:${IMAGE_TAG:-latest}
+    build: { context: ./frontend }
+    restart: unless-stopped
+    environment:
+      API_URL: http://api:8080
+    depends_on: [api]
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443", "443:443/udp"]
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${DATA_DIR:-./data}/caddy:/data
+    depends_on: [web, api]
+
+  # ---- market jobs (one service per market) -------------------------------
+  job-us:
+    image: ${IMAGE_REGISTRY:-stock-insider}/job-us:${IMAGE_TAG:-latest}
+    build: { context: ., dockerfile: jobs/us/Dockerfile }
+    profiles: [jobs]
+    environment:
+      DATABASE_URL: *db-url
+      SEC_USER_AGENT: ${SEC_USER_AGENT:?set SEC_USER_AGENT in .env}
+    depends_on:
+      db: { condition: service_healthy }
+
+  job-se:
+    image: ${IMAGE_REGISTRY:-stock-insider}/job-se:${IMAGE_TAG:-latest}
+    build: { context: ., dockerfile: jobs/se/Dockerfile }
+    profiles: [jobs]
+    environment:
+      DATABASE_URL: *db-url
+      FI_USER_AGENT: ${FI_USER_AGENT:-stock-insider/0.1 (insider trading aggregator)}
+    depends_on:
+      db: { condition: service_healthy }

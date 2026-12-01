@@ -1,0 +1,42 @@
+#cloud-config
+package_update: true
+package_upgrade: true
+packages:
+  - docker.io
+  - docker-compose-v2
+  - rsync
+  - fail2ban
+  - unattended-upgrades
+
+ssh_pwauth: false
+
+write_files:
+  - path: /usr/local/sbin/mount-data-volume
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      # The volume is attached after the server boots; wait for it.
+      set -e
+      DEV="${volume_device}"
+      for i in $(seq 1 120); do [ -e "$DEV" ] && break; sleep 2; done
+      [ -e "$DEV" ] || { echo "data volume $DEV not found" >&2; exit 1; }
+      mkdir -p /mnt/data
+      grep -q "$DEV" /etc/fstab || echo "$DEV /mnt/data ext4 discard,nofail,defaults 0 0" >> /etc/fstab
+      mountpoint -q /mnt/data || mount /mnt/data
+      mkdir -p /mnt/data/postgres /mnt/data/caddy
+
+  - path: /etc/logrotate.d/stock-insider
+    content: |
+      /var/log/stock-insider-*.log {
+        weekly
+        rotate 8
+        compress
+        missingok
+        notifempty
+      }
+
+runcmd:
+  - /usr/local/sbin/mount-data-volume
+  - systemctl enable --now docker
+  - mkdir -p /opt/stock-insider
+  - systemctl enable --now fail2ban
